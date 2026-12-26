@@ -10,6 +10,12 @@ import { Timestamp, FieldValue, getFirestore } from "firebase-admin/firestore";
 import { appMonthlyPlans } from "./plans";
 import { escapeHtml, isPlanPrice, syncPlan } from "./stripePlans";
 import { invoiceSubscriptionId, subscriptionPeriod } from "./stripeShapes";
+import {
+  buildAdminFailureEmail,
+  buildCustomerFailureEmail,
+  paymentFailureDetails,
+  shouldEmailCustomer,
+} from "./paymentFailed";
 
 export { sendEmailVerificationCode, verifyEmailVerificationCode } from "./emailVerification";
 
@@ -125,6 +131,95 @@ async function sendNewSubscriptionNotification(
   }
 }
 
+/** Marks the Stripe objects created by this site (the Stripe account is shared). */
+const SITE_APP_TAG = "soizenfier-web";
+
+function sendGridKey(): string {
+  return process.env.RUNNING_ON_LOCAL === "true"
+    ? (process.env.SOIZENFIER_SENDGRID_API_KEY ?? "")
+    : SENDGRID_API_KEY_SECRET.value();
+}
+
+/**
+ * Emails the admin (every failed attempt) and the customer (first and last
+ * failure) about a failed renewal. Stripe can deliver the same event twice and
+ * sends a new one for every retry, so each (invoice, attempt) is claimed in
+ * Firestore first: a duplicate delivery finds the claim and sends nothing. If
+ * sending fails the claim is released and the error is rethrown, so the
+ * webhook answers 500 and Stripe redelivers.
+ */
+async function notifyPaymentFailed(invoice: Stripe.Invoice, subscription: Stripe.Subscription) {
+  // The Stripe account is shared with other projects (Ntu, Zandu…): only email
+  // about subscriptions created by this site's checkout — tagged app, or
+  // (older ones) named after one of this site's plans.
+  const meta = subscription.metadata ?? {};
+  const fromThisSite = meta.app === SITE_APP_TAG ||
+    appMonthlyPlans.some((p) => p.title === meta.planName);
+  if (!meta.firebaseUserId || !fromThisSite) {
+    logger.info("Payment failure on a subscription not created by this site — no email.", {
+      subscriptionId: subscription.id,
+    });
+    return;
+  }
+
+  const sgKey = sendGridKey();
+  if (!sgKey) {
+    logger.warn("SendGrid key not set — skipping payment failure emails.");
+    return;
+  }
+
+  const failure = paymentFailureDetails(invoice, subscription);
+  const claim = getFirestore()
+    .collection("stripeNotifications")
+    .doc(`${failure.invoiceId}_payment_failed_${failure.attempt}`);
+  try {
+    await claim.create({
+      type: "invoice.payment_failed",
+      invoiceId: failure.invoiceId,
+      subscriptionId: failure.subscriptionId,
+      attempt: failure.attempt,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+  } catch (err) {
+    if ((err as { code?: number }).code === 6) {
+      logger.info("Payment failure already notified", { invoiceId: failure.invoiceId, attempt: failure.attempt });
+      return;
+    }
+    throw err;
+  }
+
+  const from = { email: "noreply@soizenfier.com", name: "SoiZenFier Technologies Inc." };
+  const admin = { email: "admin@soizenfier.com", name: "SoiZenFier Technologies Inc." };
+  sgMail.setApiKey(sgKey);
+  try {
+    const adminMail = buildAdminFailureEmail(failure);
+    const messages = [{
+      to: admin,
+      from,
+      replyTo: failure.customerEmail ? { email: failure.customerEmail, name: failure.customerName || undefined } : undefined,
+      subject: adminMail.subject,
+      html: adminMail.html,
+    }];
+    if (shouldEmailCustomer(failure)) {
+      const customerMail = buildCustomerFailureEmail(failure);
+      messages.push({
+        to: { email: failure.customerEmail, name: failure.customerName || "" },
+        from,
+        replyTo: admin,
+        subject: customerMail.subject,
+        html: customerMail.html,
+      });
+    }
+    for (const message of messages) await sgMail.send(message);
+    logger.info("Payment failure emails sent", {
+      invoiceId: failure.invoiceId, attempt: failure.attempt, recipients: messages.length,
+    });
+  } catch (err) {
+    await claim.delete();
+    throw err;
+  }
+}
+
 function buildSubscriptionEmail(p: {
   customerName: string;
   customerEmail: string;
@@ -221,6 +316,19 @@ async function handleSoizenfierStripeWebhook(
         const subscription = await stripe.subscriptions.retrieve(subId);
         await updateUserSubscription(subscription);
       }
+      break;
+    }
+    // A renewal (or first) payment failed: refresh the status (past_due) and
+    // tell the admin and the customer.
+    case "invoice.payment_failed": {
+      const fromEvent = event.data.object as Stripe.Invoice;
+      if (!fromEvent.id) break;
+      const invoice = await stripe.invoices.retrieve(fromEvent.id);
+      const subId = invoiceSubscriptionId(invoice);
+      if (!subId) break;
+      const subscription = await stripe.subscriptions.retrieve(subId);
+      await updateUserSubscription(subscription);
+      await notifyPaymentFailed(invoice, subscription);
       break;
     }
     case "customer.subscription.created":
@@ -520,7 +628,13 @@ export const createCheckoutSession = onRequest(
         ...(mode === "subscription"
           ? {
               subscription_data: {
-                metadata: { firebaseUserId: decodedUser.uid, planName: plan!.title },
+                metadata: {
+                  firebaseUserId: decodedUser.uid,
+                  planName: plan!.title,
+                  app: SITE_APP_TAG,
+                  // Language of the customer's emails (payment failures).
+                  locale: locale === "fr" ? "fr" : "en",
+                },
               },
             }
           : {}),

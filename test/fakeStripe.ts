@@ -17,6 +17,7 @@ export class FakeStripe {
   productStore = new Map<string, Obj>();
   priceStore = new Map<string, Obj>();
   subscriptionStore = new Map<string, Obj>();
+  invoiceStore = new Map<string, Obj>();
   checkoutSessionsCreated: Obj[] = [];
   portalSessionsCreated: Obj[] = [];
   failCheckout = false;
@@ -30,6 +31,7 @@ export class FakeStripe {
     this.productStore.clear();
     this.priceStore.clear();
     this.subscriptionStore.clear();
+    this.invoiceStore.clear();
     this.checkoutSessionsCreated = [];
     this.portalSessionsCreated = [];
     this.failCheckout = false;
@@ -125,6 +127,42 @@ export class FakeStripe {
       data: [...this.subscriptionStore.values()].filter((s) => s.customer === customer),
     }),
   };
+
+  invoices = {
+    retrieve: async (id: string) => {
+      const invoice = this.invoiceStore.get(id);
+      if (!invoice) throw new Error(`No such invoice: '${id}'`);
+      return invoice;
+    },
+  };
+
+  /**
+   * Seeds an invoice shaped like the real `Stripe.Invoice` (API 2026-11-18.endive):
+   * the subscription is under `parent.subscription_details`. Shape confirmed
+   * against Stripe test mode by scripts/verify-payment-failed.ts.
+   */
+  addInvoice(subscriptionId: string, overrides: Obj = {}) {
+    const invoice = {
+      id: this.nextId("in"),
+      object: "invoice",
+      livemode: false,
+      status: "open",
+      billing_reason: "subscription_cycle",
+      amount_due: 4950,
+      currency: "cad",
+      attempt_count: 1,
+      attempted: true,
+      next_payment_attempt: 1_767_920_100, // 2026-01-09 00:55 UTC
+      customer: "cus_seed",
+      customer_email: "client@example.com",
+      customer_name: "Client Name",
+      hosted_invoice_url: "https://invoice.stripe.com/i/acct_test/inv_fake",
+      parent: { type: "subscription_details", subscription_details: { subscription: subscriptionId } },
+      ...overrides,
+    };
+    this.invoiceStore.set(invoice.id, invoice);
+    return invoice;
+  }
 
   /** Seeds a price shaped like the real `Stripe.Price` object. */
   addPrice(overrides: Obj = {}) {

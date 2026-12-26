@@ -14,7 +14,8 @@
     "test": "cd .. && firebase emulators:exec --project demo-soizenfier --only auth,firestore 'npm --prefix functions run test:run'",
     "test:run": "vitest run",
     "test:coverage": "cd .. && firebase emulators:exec --project demo-soizenfier --only auth,firestore 'npm --prefix functions run test:run -- --coverage'",
-    "verify:stripe-prices": "tsx scripts/verify-stripe-prices.ts"
+    "verify:stripe-prices": "tsx scripts/verify-stripe-prices.ts",
+    "verify:payment-failed": "tsx scripts/verify-payment-failed.ts"
   },
   "engines": {
     "node": "22"

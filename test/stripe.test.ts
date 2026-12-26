@@ -188,7 +188,15 @@ describe("createCheckoutSession", () => {
     expect(params.subscription_data.metadata).toEqual({
       firebaseUserId: uid,
       planName: "Essential Care",
+      app: "soizenfier-web",
+      locale: "fr",
     });
+  });
+
+  it("records English as the email language for any non-French checkout", async () => {
+    const { authHeader } = await createUserWithToken("bob@example.com");
+    await call(createCheckoutSession, { headers: authHeader, body: checkoutBody({ locale: "de" }) });
+    expect(fakeStripe.checkoutSessionsCreated[0].subscription_data.metadata.locale).toBe("en");
   });
 
   it("creates the Stripe customer once and stores it under the test-mode field", async () => {
@@ -589,6 +597,144 @@ describe("SoiZenFierPaymentEvent", () => {
     expect(res.statusCode).toBe(200);
     const user = (await db().collection("users").doc("u1").get()).data()!;
     expect(user.subscriptions[sub.id].status).toBe("active");
+  });
+
+  describe("invoice.payment_failed", () => {
+    const failedSub = (metadata: Record<string, string> = {}) =>
+      fakeStripe.addSubscription({
+        status: "past_due",
+        metadata: { firebaseUserId: "u1", planName: "Essential Care", ...metadata },
+      });
+    // The event payload is deliberately thin: the handler must re-read the invoice.
+    const failedEvent = (invoiceId: string) =>
+      signedRequest(subscriptionEvent("invoice.payment_failed", { id: invoiceId, object: "invoice" }));
+    const mails = () => sgMail.send.mock.calls.map((c) => c[0]);
+    const toCustomer = () => mails().filter((m) => m.to.email !== "admin@soizenfier.com");
+    const toAdmin = () => mails().filter((m) => m.to.email === "admin@soizenfier.com");
+
+    it("on the first failure, stores past_due and emails the admin and the customer (both languages when unknown)", async () => {
+      const sub = failedSub();
+      const invoice = fakeStripe.addInvoice(sub.id);
+      const res = await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      expect(res.statusCode).toBe(200);
+
+      const user = (await db().collection("users").doc("u1").get()).data()!;
+      expect(user.subscriptions[sub.id].status).toBe("past_due");
+
+      expect(toAdmin()).toHaveLength(1);
+      expect(toAdmin()[0].subject).toBe("Payment failed — Essential Care (Client Name) — attempt 1");
+      expect(toAdmin()[0].replyTo).toEqual({ email: "client@example.com", name: "Client Name" });
+      expect(toAdmin()[0].html).toContain(`https://dashboard.stripe.com/test/invoices/${invoice.id}`);
+
+      expect(toCustomer()).toHaveLength(1);
+      const mail = toCustomer()[0];
+      expect(mail.to).toEqual({ email: "client@example.com", name: "Client Name" });
+      expect(mail.replyTo.email).toBe("admin@soizenfier.com");
+      expect(mail.subject).toBe("Votre paiement SoiZenFier n'a pas abouti / Your SoiZenFier payment didn't go through");
+      expect(mail.html).toContain("49,50");
+      expect(mail.html).toContain("$49.50");
+      // next_payment_attempt 2026-01-09 00:55 UTC is the evening of January 8 in Toronto.
+      expect(mail.html).toContain("jeudi 8 janvier 2026");
+      expect(mail.html).toContain("Thursday, January 8, 2026");
+      expect(mail.html).toContain('href="https://invoice.stripe.com/i/acct_test/inv_fake"');
+    });
+
+    it("writes to a French customer in French only", async () => {
+      const sub = failedSub({ locale: "fr" });
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id).id));
+      const mail = toCustomer()[0];
+      expect(mail.subject).toBe("Votre paiement SoiZenFier n'a pas abouti");
+      expect(mail.html).toContain("Nous réessaierons automatiquement le");
+      expect(mail.html).not.toContain("We'll try again");
+    });
+
+    it("on a middle retry, only the admin is emailed", async () => {
+      const sub = failedSub({ locale: "en" });
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id, { attempt_count: 2 }).id));
+      expect(toAdmin()).toHaveLength(1);
+      expect(toAdmin()[0].html).toContain("only the first and the last failures are sent");
+      expect(toCustomer()).toHaveLength(0);
+    });
+
+    it("on the final attempt, tells the customer there is no retry left", async () => {
+      const sub = failedSub({ locale: "en" });
+      const invoice = fakeStripe.addInvoice(sub.id, { attempt_count: 4, next_payment_attempt: null });
+      await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      expect(toCustomer()).toHaveLength(1);
+      expect(toCustomer()[0].html).toContain("This was the last automatic attempt");
+      expect(toAdmin()[0].html).toContain("No retry left");
+    });
+
+    it("sends nothing twice when Stripe delivers the same event again, even concurrently", async () => {
+      const sub = failedSub();
+      const invoice = fakeStripe.addInvoice(sub.id);
+      await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      expect(mails()).toHaveLength(2); // admin + customer, once
+
+      sgMail.send.mockClear();
+      const retry = fakeStripe.addInvoice(sub.id, { attempt_count: 2 });
+      const results = await Promise.all([
+        call(SoiZenFierPaymentEvent, failedEvent(retry.id)),
+        call(SoiZenFierPaymentEvent, failedEvent(retry.id)),
+      ]);
+      expect(results.map((r) => r.statusCode)).toEqual([200, 200]);
+      expect(mails()).toHaveLength(1); // admin only, once
+    });
+
+    it("answers 500 and releases the claim when sending fails, so Stripe's redelivery sends it", async () => {
+      const sub = failedSub();
+      const invoice = fakeStripe.addInvoice(sub.id);
+      sgMail.send.mockRejectedValueOnce(new Error("SendGrid down"));
+      expect((await call(SoiZenFierPaymentEvent, failedEvent(invoice.id))).statusCode).toBe(500);
+
+      sgMail.send.mockClear();
+      expect((await call(SoiZenFierPaymentEvent, failedEvent(invoice.id))).statusCode).toBe(200);
+      expect(toAdmin()).toHaveLength(1);
+      expect(toCustomer()).toHaveLength(1);
+    });
+
+    it("escapes the customer's name and the plan name in the HTML", async () => {
+      const sub = failedSub({ planName: "Plan <b>", app: "soizenfier-web" });
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id, { customer_name: "Eve <script>" }).id));
+      for (const mail of mails()) {
+        expect(mail.html).not.toContain("<script>");
+        expect(mail.html).not.toContain("<b>");
+      }
+      expect(toCustomer()[0].html).toContain("Eve &lt;script&gt;");
+    });
+
+    it.each([
+      ["no metadata", {}],
+      // Shared Stripe account: another project's subscription with a Firebase user.
+      ["another project's plan", { firebaseUserId: "u1", planName: "Ntu Premium" }],
+    ])("emails no one for a subscription that this site did not create (%s)", async (_l, metadata) => {
+      const sub = fakeStripe.addSubscription({ status: "past_due", metadata });
+      const res = await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id).id));
+      expect(res.statusCode).toBe(200);
+      expect(sgMail.send).not.toHaveBeenCalled();
+    });
+
+    it("accepts a new subscription by its app tag, whatever its plan name", async () => {
+      const sub = failedSub({ planName: "Custom Plan", app: "soizenfier-web" });
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id).id));
+      expect(toAdmin()).toHaveLength(1);
+    });
+
+    it("emails only the admin when the invoice has no customer email", async () => {
+      const sub = failedSub();
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id, { customer_email: null }).id));
+      expect(toAdmin()).toHaveLength(1);
+      expect(toAdmin()[0].replyTo).toBeUndefined();
+      expect(toCustomer()).toHaveLength(0);
+    });
+
+    it("ignores a failed invoice that is not tied to a subscription", async () => {
+      const invoice = fakeStripe.addInvoice("unused", { parent: null });
+      const res = await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      expect(res.statusCode).toBe(200);
+      expect(sgMail.send).not.toHaveBeenCalled();
+    });
   });
 
   it("acknowledges unhandled event types", async () => {
