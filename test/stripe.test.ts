@@ -389,6 +389,19 @@ describe("syncUserSubscriptions", () => {
       interval: "month",
     });
   });
+
+  it("fills in the retry details of a failure that happened before the webhook handled it", async () => {
+    const { uid, authHeader } = await createUserWithToken("bob@example.com");
+    await db().collection("users").doc(uid).set({ stripeTestCustomerId: "cus_bob" });
+    const sub = fakeStripe.addSubscription({ customer: "cus_bob", status: "past_due", metadata: { planName: "Essential Care" } });
+    const invoice = fakeStripe.addInvoice(sub.id, { next_payment_attempt: 1_798_505_709 });
+    sub.latest_invoice = invoice.id;
+
+    await call(syncUserSubscriptions, { headers: authHeader });
+    const stored = (await db().collection("users").doc(uid).get()).data()!.subscriptions[sub.id];
+    expect(stored.paymentFailure).toMatchObject({ invoiceId: invoice.id, attempt: 1, amount: 4950, currency: "cad", livemode: false });
+    expect(stored.paymentFailure.nextAttempt.toMillis()).toBe(1_798_505_709_000);
+  });
 });
 
 // ── createCustomerPortalSession ──────────────────────────────────────────────
@@ -503,6 +516,19 @@ describe("SoiZenFierPaymentEvent", () => {
     const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
     expect(stored.status).toBe("canceled");
     expect(stored.canceled_at.toMillis()).toBe(1_763_000_000_000);
+  });
+
+  it("keeps the website package and domain set from /admin when Stripe updates the subscription", async () => {
+    const sub = fakeStripe.addSubscription({ metadata: { firebaseUserId: "u1" } });
+    await db().collection("users").doc("u1").set({
+      subscriptions: { [sub.id]: { status: "active", websitePackage: "business", domain: "client.com" } },
+    });
+    // e.g. the monthly renewal
+    await call(SoiZenFierPaymentEvent, signedRequest(subscriptionEvent("customer.subscription.updated", sub)));
+    const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
+    expect(stored.status).toBe("active");
+    expect(stored.websitePackage).toBe("business");
+    expect(stored.domain).toBe("client.com");
   });
 
   it("updates one subscription as a nested field without touching the others", async () => {
@@ -646,6 +672,45 @@ describe("SoiZenFierPaymentEvent", () => {
       expect(mail.subject).toBe("Votre paiement SoiZenFier n'a pas abouti");
       expect(mail.html).toContain("Nous réessaierons automatiquement le");
       expect(mail.html).not.toContain("We'll try again");
+    });
+
+    it("stores the retry details on the subscription for /admin", async () => {
+      const sub = failedSub();
+      const invoice = fakeStripe.addInvoice(sub.id, { attempt_count: 2 });
+      await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
+      expect(stored.paymentFailure).toMatchObject({ invoiceId: invoice.id, attempt: 2, amount: 4950, currency: "cad" });
+      expect(stored.paymentFailure.nextAttempt.toMillis()).toBe(1_767_920_100_000);
+    });
+
+    it("records 'no retry left' after the final attempt", async () => {
+      const sub = failedSub();
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id, { attempt_count: 4, next_payment_attempt: null }).id));
+      const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
+      expect(stored.paymentFailure).toMatchObject({ attempt: 4, nextAttempt: null });
+    });
+
+    it("clears the retry details once a retry succeeds", async () => {
+      const sub = failedSub();
+      const invoice = fakeStripe.addInvoice(sub.id);
+      await call(SoiZenFierPaymentEvent, failedEvent(invoice.id));
+      // The retry is paid: Stripe marks the subscription active again.
+      sub.status = "active";
+      invoice.status = "paid";
+      await call(SoiZenFierPaymentEvent, signedRequest(subscriptionEvent("invoice.paid", invoice)));
+      const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
+      expect(stored.status).toBe("active");
+      expect(stored.paymentFailure).toBeUndefined();
+    });
+
+    it("keeps the last retry details when the subscription is canceled after the final attempt", async () => {
+      const sub = failedSub();
+      await call(SoiZenFierPaymentEvent, failedEvent(fakeStripe.addInvoice(sub.id, { attempt_count: 4, next_payment_attempt: null }).id));
+      sub.status = "canceled";
+      await call(SoiZenFierPaymentEvent, signedRequest(subscriptionEvent("customer.subscription.deleted", sub)));
+      const stored = (await db().collection("users").doc("u1").get()).data()!.subscriptions[sub.id];
+      expect(stored.status).toBe("canceled");
+      expect(stored.paymentFailure).toMatchObject({ attempt: 4, nextAttempt: null });
     });
 
     it("on a middle retry, only the admin is emailed", async () => {

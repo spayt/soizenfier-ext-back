@@ -50,6 +50,30 @@ export function paymentFailureDetails(
   };
 }
 
+/** What /admin shows about a failed renewal (stored on the subscription). */
+export type PaymentFailureRecord = {
+  invoiceId: string;
+  attempt: number;
+  /** Next automatic retry (seconds), or null when there is no retry left. */
+  nextAttempt: number | null;
+  amount: number;
+  currency: string;
+  livemode: boolean;
+};
+
+/** Retry state of an unpaid, already attempted invoice; undefined otherwise. */
+export function paymentFailureRecord(invoice: Stripe.Invoice): PaymentFailureRecord | undefined {
+  if (invoice.status !== "open" || !invoice.attempted || !invoice.attempt_count) return undefined;
+  return {
+    invoiceId: invoice.id ?? "",
+    attempt: invoice.attempt_count,
+    nextAttempt: invoice.next_payment_attempt ?? null,
+    amount: invoice.amount_due ?? 0,
+    currency: invoice.currency ?? "cad",
+    livemode: invoice.livemode ?? false,
+  };
+}
+
 /**
  * The customer hears about the first failure and about the last one (no
  * retry left). Retries in between only notify the admin, to avoid one email

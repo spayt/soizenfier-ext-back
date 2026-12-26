@@ -14,7 +14,9 @@ import {
   buildAdminFailureEmail,
   buildCustomerFailureEmail,
   paymentFailureDetails,
+  paymentFailureRecord,
   shouldEmailCustomer,
+  type PaymentFailureRecord,
 } from "./paymentFailed";
 
 export { sendEmailVerificationCode, verifyEmailVerificationCode } from "./emailVerification";
@@ -34,7 +36,31 @@ const STRIPE_LIVE_WEBHOOK_SECRET = defineSecret(
 );
 const SENDGRID_API_KEY_SECRET = defineSecret("SOIZENFIER_SENDGRID_API_KEY");
 
-async function updateUserSubscription(subscription: Stripe.Subscription) {
+/**
+ * Failed-renewal details to store on the subscription (shown in /admin):
+ * null clears them (the subscription is paid up again), undefined leaves them
+ * untouched (nothing reliable to say, e.g. canceled after the last attempt).
+ */
+async function paymentFailureFor(
+  stripe: Stripe,
+  subscription: Stripe.Subscription,
+  invoice?: Stripe.Invoice,
+): Promise<PaymentFailureRecord | null | undefined> {
+  if (subscription.status === "active" || subscription.status === "trialing") return null;
+  if (subscription.status !== "past_due" && subscription.status !== "unpaid") return undefined;
+  let failed = invoice;
+  if (!failed) {
+    const latest = subscription.latest_invoice;
+    if (!latest) return undefined;
+    failed = typeof latest === "string" ? await stripe.invoices.retrieve(latest) : latest;
+  }
+  return paymentFailureRecord(failed) ?? undefined;
+}
+
+async function updateUserSubscription(
+  subscription: Stripe.Subscription,
+  paymentFailure?: PaymentFailureRecord | null,
+) {
   const firebaseUserId = subscription.metadata?.firebaseUserId || null;
   if (!firebaseUserId) {
     logger.warn("Subscription has no firebaseUserId in metadata", {
@@ -62,18 +88,32 @@ async function updateUserSubscription(subscription: Stripe.Subscription) {
     updatedAt: FieldValue.serverTimestamp(),
   };
 
+  const failureData = paymentFailure
+    ? {
+        ...paymentFailure,
+        nextAttempt: toFirestoreTimestamp(paymentFailure.nextAttempt),
+        updatedAt: FieldValue.serverTimestamp(),
+      }
+    : null;
+
+  // One dot path per Stripe field: the entry also holds fields set from /admin
+  // (websitePackage, domain) that a whole-entry write would erase.
+  const prefix = `subscriptions.${subscription.id}`;
+  const updates: Record<string, unknown> = { updatedAt: FieldValue.serverTimestamp() };
+  for (const [key, value] of Object.entries(subscriptionData)) updates[`${prefix}.${key}`] = value;
+  if (paymentFailure === null) updates[`${prefix}.paymentFailure`] = FieldValue.delete();
+  else if (failureData) updates[`${prefix}.paymentFailure`] = failureData;
+
   try {
-    // Dot-path update merges only this subscription entry into the map
-    await userRef.update({
-      [`subscriptions.${subscription.id}`]: subscriptionData,
-      updatedAt: FieldValue.serverTimestamp(),
-    });
+    await userRef.update(updates);
   } catch {
     // Document may not exist yet on very first subscription event
     await userRef.set(
       {
         uid: firebaseUserId,
-        subscriptions: { [subscription.id]: subscriptionData },
+        subscriptions: {
+          [subscription.id]: failureData ? { ...subscriptionData, paymentFailure: failureData } : subscriptionData,
+        },
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true },
@@ -314,7 +354,7 @@ async function handleSoizenfierStripeWebhook(
       const subId = invoiceSubscriptionId(invoice);
       if (subId) {
         const subscription = await stripe.subscriptions.retrieve(subId);
-        await updateUserSubscription(subscription);
+        await updateUserSubscription(subscription, await paymentFailureFor(stripe, subscription));
       }
       break;
     }
@@ -327,7 +367,7 @@ async function handleSoizenfierStripeWebhook(
       const subId = invoiceSubscriptionId(invoice);
       if (!subId) break;
       const subscription = await stripe.subscriptions.retrieve(subId);
-      await updateUserSubscription(subscription);
+      await updateUserSubscription(subscription, await paymentFailureFor(stripe, subscription, invoice));
       await notifyPaymentFailed(invoice, subscription);
       break;
     }
@@ -338,7 +378,7 @@ async function handleSoizenfierStripeWebhook(
       // version, whatever version the webhook endpoint is configured with.
       const fromEvent = event.data.object as Stripe.Subscription;
       const subscription = await stripe.subscriptions.retrieve(fromEvent.id);
-      await updateUserSubscription(subscription);
+      await updateUserSubscription(subscription, await paymentFailureFor(stripe, subscription));
       break;
     }
     default: {
@@ -742,7 +782,7 @@ export const syncUserSubscriptions = onRequest(
     const stripeSubscriptions = await stripe.subscriptions.list({
       customer: stripeCustomerId,
       limit: 100,
-      expand: ["data.items.data.price"],
+      expand: ["data.items.data.price", "data.latest_invoice"],
     });
 
     let synced = 0;
@@ -752,7 +792,11 @@ export const syncUserSubscriptions = onRequest(
         ...sub,
         metadata: { ...sub.metadata, firebaseUserId: decodedUser.uid },
       };
-      await updateUserSubscription(enriched as Stripe.Subscription);
+      // Also fills in the retry details of a failure that predates the webhook.
+      await updateUserSubscription(
+        enriched as Stripe.Subscription,
+        await paymentFailureFor(stripe, enriched as Stripe.Subscription),
+      );
       synced++;
     }
 

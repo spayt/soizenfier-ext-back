@@ -27,6 +27,7 @@ import {
   buildAdminFailureEmail,
   buildCustomerFailureEmail,
   paymentFailureDetails,
+  paymentFailureRecord,
   shouldEmailCustomer,
 } from "../src/paymentFailed";
 
@@ -136,6 +137,19 @@ async function main() {
       const hours = ((f.nextAttempt - (periodEnd)) / 3600).toFixed(1);
       report("PASS", `next_payment_attempt ${new Date(f.nextAttempt * 1000).toISOString()} (${hours} h after the period end)`);
     }
+
+    // What /admin shows, from the invoice (webhook) and from the subscription
+    // list with its latest invoice expanded (the sync button's backfill path).
+    const record = paymentFailureRecord(invoice);
+    report(record?.attempt === invoice.attempt_count && record?.nextAttempt === invoice.next_payment_attempt ? "PASS" : "FAIL",
+      `admin retry record from the invoice: ${JSON.stringify(record)}`);
+    const listed = await stripe.subscriptions.list({
+      customer: customer.id, limit: 10, expand: ["data.items.data.price", "data.latest_invoice"],
+    });
+    const latest = listed.data.find((s) => s.id === sub.id)?.latest_invoice;
+    const fromList = latest && typeof latest !== "string" ? paymentFailureRecord(latest) : undefined;
+    report(fromList?.invoiceId === invoice.id ? "PASS" : "FAIL",
+      `sync path: expanded latest_invoice gives the same record (${typeof latest === "string" ? "not expanded" : fromList?.invoiceId})`);
 
     const customerMail = buildCustomerFailureEmail(f);
     const adminMail = buildAdminFailureEmail(f);
