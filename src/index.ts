@@ -644,6 +644,7 @@ export const createCheckoutSession = onRequest(
             product_data: { name: plan.title },
             unit_amount: plan.amountCents,
             recurring: { interval: "month" },
+            tax_behavior: plan.taxBehavior,
           },
           quantity: 1,
         }];
@@ -667,6 +668,13 @@ export const createCheckoutSession = onRequest(
         mode: mode as Stripe.Checkout.SessionCreateParams.Mode,
         ...(mode === "subscription"
           ? {
+              // Taxes on care plans (plans.ts taxBehavior): Stripe Tax adds
+              // GST/HST/QST from the billing address where SoiZenFier is
+              // registered; the address is saved on the customer so the
+              // monthly renewals are taxed the same way.
+              automatic_tax: { enabled: true },
+              billing_address_collection: "required" as const,
+              customer_update: { address: "auto" as const, name: "auto" as const },
               subscription_data: {
                 metadata: {
                   firebaseUserId: decodedUser.uid,

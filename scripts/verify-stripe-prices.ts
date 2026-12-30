@@ -27,7 +27,7 @@ import { readFileSync } from "fs";
 import { resolve } from "path";
 import Stripe from "stripe";
 import { appMonthlyPlans } from "../src/plans";
-import { syncPlan } from "../src/stripePlans";
+import { isPlanPrice, syncPlan } from "../src/stripePlans";
 import { invoiceSubscriptionId, subscriptionPeriod } from "../src/stripeShapes";
 import { STRIPE_API_VERSION } from "../src/utils";
 import { monthlyPlans } from "../../lib/pricing";
@@ -85,6 +85,7 @@ async function checkPlan(stripe: Stripe, plan: (typeof appMonthlyPlans)[number])
       product_data: { name: plan.title },
       unit_amount: plan.amountCents,
       recurring: { interval: "month" },
+      tax_behavior: plan.taxBehavior,
     },
     quantity: 1,
   });
@@ -106,12 +107,11 @@ async function checkPlan(stripe: Stripe, plan: (typeof appMonthlyPlans)[number])
   const product = search.data[0];
   const prices = await stripe.prices.list({ product: product.id, active: true, limit: 100 });
   const monthly = prices.data.filter((p) => p.recurring?.interval === "month");
-  const matching = monthly.filter(
-    (p) => p.unit_amount === plan.amountCents && p.currency === plan.currency,
-  );
+  // Same rule as createCheckoutSession (amount, currency, monthly, tax behaviour).
+  const matching = monthly.filter((p) => isPlanPrice(p, plan));
   if (monthly.length !== 1 || matching.length !== 1) {
-    const found = monthly.map((p) => `${p.id}=${p.unit_amount} ${p.currency}`).join(", ") || "none";
-    report("FAIL", `${label}: expected exactly one active monthly price at this amount, found: ${found} — run with --fix (test mode) or "Sync plans" from the admin page`);
+    const found = monthly.map((p) => `${p.id}=${p.unit_amount} ${p.currency} tax_behavior=${p.tax_behavior}`).join(", ") || "none";
+    report("FAIL", `${label}: expected exactly one active monthly price at this amount with tax_behavior=${plan.taxBehavior}, found: ${found} — run with --fix (test mode) or "Sync plans" from the admin page`);
     return;
   }
   const synced = await checkoutCharges(stripe, { price: matching[0].id, quantity: 1 });

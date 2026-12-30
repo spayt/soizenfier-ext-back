@@ -3,13 +3,15 @@ import { appMonthlyPlans } from "./plans";
 
 export type AppPlan = (typeof appMonthlyPlans)[number];
 
-/** True when `price` charges exactly what `plan` says, monthly. */
+/** True when `price` charges exactly what `plan` says, monthly, with its tax treatment. */
 export function isPlanPrice(price: Stripe.Price, plan: AppPlan): boolean {
   return (
     price.active &&
     price.unit_amount === plan.amountCents &&
     price.currency === plan.currency &&
-    price.recurring?.interval === "month"
+    price.recurring?.interval === "month" &&
+    // Prices created before taxes were added have no tax_behavior: replaced.
+    price.tax_behavior === plan.taxBehavior
   );
 }
 
@@ -58,6 +60,7 @@ export async function ensurePlanPrice(
     unit_amount: plan.amountCents,
     currency: plan.currency,
     recurring: { interval: "month" },
+    tax_behavior: plan.taxBehavior,
     metadata: { appPlanId: plan.id },
   });
   return created.id;

@@ -101,6 +101,30 @@ describe("createCheckoutSession", () => {
     expect(priceData.unit_amount).toBe(essential.amountCents);
     expect(priceData.currency).toBe("cad");
     expect(priceData.recurring).toEqual({ interval: "month" });
+    expect(priceData.tax_behavior).toBe("exclusive");
+  });
+
+  it("adds taxes to care plans: Stripe Tax from the billing address, saved for renewals", async () => {
+    const { authHeader } = await createUserWithToken("bob@example.com");
+    await call(createCheckoutSession, { headers: authHeader, body: checkoutBody() });
+    const params = fakeStripe.checkoutSessionsCreated[0];
+    expect(params.automatic_tax).toEqual({ enabled: true });
+    expect(params.billing_address_collection).toBe("required");
+    // Required by Stripe with an existing customer, and what taxes the renewals.
+    expect(params.customer_update).toEqual({ address: "auto", name: "auto" });
+  });
+
+  it("leaves one-off payments untaxed and unchanged", async () => {
+    const { authHeader } = await createUserWithToken("bob@example.com");
+    await call(createCheckoutSession, {
+      headers: authHeader,
+      body: checkoutBody({ mode: "payment", planId: undefined, amount: 25000, currency: "cad" }),
+    });
+    const params = fakeStripe.checkoutSessionsCreated[0];
+    expect(params).not.toHaveProperty("automatic_tax");
+    expect(params).not.toHaveProperty("customer_update");
+    expect(params).not.toHaveProperty("billing_address_collection");
+    expect(params.line_items[0].price_data).not.toHaveProperty("tax_behavior");
   });
 
   it("limits checkout to cards with the current API parameter", async () => {
@@ -142,6 +166,7 @@ describe("createCheckoutSession", () => {
     ["is archived", { unit_amount: 4950, active: false }],
     ["is in another currency", { unit_amount: 4950, currency: "usd" }],
     ["is yearly", { unit_amount: 4950, recurring: { interval: "year" } }],
+    ["was created before taxes (no tax behaviour)", { unit_amount: 4950, tax_behavior: "unspecified" }],
   ])("ignores a stored price that %s and charges the plan amount inline", async (_l, overrides) => {
     const price = fakeStripe.addPrice(overrides);
     await db().collection("config").doc("stripePricing").set({ essential: { testPriceId: price.id } });
@@ -286,6 +311,7 @@ describe("syncPlansToStripe", () => {
       expect(price.unit_amount).toBe(plan.amountCents);
       expect(price.currency).toBe(plan.currency);
       expect(price.recurring).toEqual({ interval: "month" });
+      expect(price.tax_behavior).toBe("exclusive");
       expect(stored[plan.id].livePriceId).toBeUndefined();
     }
   });
@@ -345,6 +371,23 @@ describe("syncPlansToStripe", () => {
     expect(fakeStripe.priceStore.get(duplicate.id)!.active).toBe(false);
     const stored = (await db().collection("config").doc("stripePricing").get()).data()!;
     expect(stored.essential.testPriceId).toBe(active[0].id);
+  });
+
+  it("replaces the prices created before taxes: archives them and creates tax-exclusive ones", async () => {
+    const header = await adminHeader();
+    await call(syncPlansToStripe, { headers: header });
+    const stored = (await db().collection("config").doc("stripePricing").get()).data()!;
+    const oldPriceId = stored.essential.testPriceId;
+    // The price as it exists today in Stripe: same amount, no tax behaviour.
+    fakeStripe.priceStore.set(oldPriceId, { ...fakeStripe.priceStore.get(oldPriceId)!, tax_behavior: "unspecified" });
+
+    await call(syncPlansToStripe, { headers: header });
+    const updated = (await db().collection("config").doc("stripePricing").get()).data()!;
+    expect(updated.essential.testPriceId).not.toBe(oldPriceId);
+    expect(fakeStripe.priceStore.get(oldPriceId)!.active).toBe(false);
+    expect(fakeStripe.priceStore.get(updated.essential.testPriceId)).toMatchObject({
+      unit_amount: essential.amountCents, tax_behavior: "exclusive", active: true,
+    });
   });
 
   it("keeps the live price ID when syncing in test mode", async () => {

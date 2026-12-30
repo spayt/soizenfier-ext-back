@@ -93,7 +93,8 @@ export class FakeStripe {
 
   prices = {
     create: async (params: Obj) => {
-      const price = { id: this.nextId("price"), object: "price", active: true, ...params };
+      // Real API: a price created without tax_behavior reads back "unspecified".
+      const price = { id: this.nextId("price"), object: "price", active: true, tax_behavior: "unspecified", ...params };
       this.priceStore.set(price.id, price);
       return price;
     },
@@ -173,6 +174,7 @@ export class FakeStripe {
       currency: "cad",
       unit_amount: 4950,
       recurring: { interval: "month" },
+      tax_behavior: "exclusive",
       ...overrides,
     };
     this.priceStore.set(price.id, price);
